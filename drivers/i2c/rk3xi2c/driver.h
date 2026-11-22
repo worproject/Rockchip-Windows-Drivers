@@ -97,6 +97,11 @@ typedef struct _RK3XI2C_CONTEXT
     //Synchronization
     WDFWAITLOCK waitLock;
     KEVENT waitEvent;
+    UINT32 interruptMask;
+    UINT32 pendingInterrupts;
+    BOOLEAN dpcActive;
+    BOOLEAN signalPending;
+    BOOLEAN transferAborted;
     BOOLEAN isBusy;
 
     //Current Message
