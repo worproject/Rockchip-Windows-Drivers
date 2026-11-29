@@ -17,6 +17,24 @@ Abstract:
 #include "endpoints.h"
 #include "minwavert.h"
 #include "mintopo.h"
+#include "hw.h"
+
+// ELD byte 5, bits 3:2, is the connection type of the sink, the same fields
+// as DRM_ELD_CONN_TYPE_* in Linux include/drm/drm_eld.h: 01 is DisplayPort and
+// 00 is HDMI. The display driver fills it, so the audio driver needs no other
+// description of the link.
+#define RKHDMIAUDIO_ELD_CONN_TYPE_MASK 0x0c
+#define RKHDMIAUDIO_ELD_CONN_TYPE_DP 0x04
+
+// The port of DP0 (rockchip,hdmi-port = 2). The two HDMI ports keep 0 and 1.
+#define RKHDMIAUDIO_PORT_DP0 2
+
+// Adapter common calls this when the display driver reports a changed HDMI or
+// DP jack state; the miniport then raises the jack information change event.
+static VOID RkHdmiAudioJackNotify(PVOID Context)
+{
+    ((CMiniportTopology*)Context)->JackInfoChanged();
+}
 
 //=============================================================================
 #pragma code_seg("PAGE")
@@ -256,9 +274,196 @@ Return Value:
         DPF(D_ERROR, ("Init: CMiniportTopologyCsAudioRk3x::Init failed, 0x%x", ntStatus)),
         Done);
 
+    // Only the "hdmi" topology takes part in the display driver interface. The
+    // DP port uses the same topology with rockchip,hdmi-port = 2. The
+    // registration adds a reference, released by the adapter on cleanup, so no
+    // unregister call is needed here.
+    if (m_AdapterCommon)
+    {
+        BOOLEAN isJack = FALSE;
+        char *topology = m_AdapterCommon->GetTopology(&isJack);
+
+        if (!isJack && topology && strcmp(topology, HDMI_TPLG) == 0)
+        {
+            RK_HDMI_AUDIO_MSG status;
+            ULONG reason = m_AdapterCommon->GetHdmiAudioStatus(&status);
+
+            // Register even without a display driver yet: a later status
+            // message must raise the jack change event.
+            if (reason == HDMIAUDIO_STATUS_AVAILABLE ||
+                reason == HDMIAUDIO_STATUS_NO_DISPLAY)
+            {
+                PUNKNOWN self = NULL;
+
+                if (NT_SUCCESS(this->QueryInterface(IID_IUnknown, (PVOID*)&self)))
+                {
+                    m_AdapterCommon->RegisterHdmiAudioJackClient(self, this, &RkHdmiAudioJackNotify);
+                    self->Release();
+                }
+            }
+        }
+    }
+
 Done:
     return ntStatus;
 } // Init
+
+//=============================================================================
+#pragma code_seg()
+BOOLEAN
+CMiniportTopology::HdmiJackInterfaceAvailable()
+{
+    RK_HDMI_AUDIO_MSG status;
+
+    if (!m_AdapterCommon)
+    {
+        return FALSE;
+    }
+
+    return (m_AdapterCommon->GetHdmiAudioStatus(&status) == HDMIAUDIO_STATUS_AVAILABLE) ? TRUE : FALSE;
+} // HdmiJackInterfaceAvailable
+
+//=============================================================================
+#pragma code_seg()
+BOOLEAN
+CMiniportTopology::HdmiJackIsConnected()
+{
+    RK_HDMI_AUDIO_MSG status;
+
+    // Without the interface the jack is always reported as connected, as
+    // before.
+    if (!m_AdapterCommon ||
+        m_AdapterCommon->GetHdmiAudioStatus(&status) != HDMIAUDIO_STATUS_AVAILABLE)
+    {
+        return TRUE;
+    }
+
+    return ((status.Flags & (RKHDMIAUDIO_FLAG_CONNECTED | RKHDMIAUDIO_FLAG_AUDIO)) ==
+        (RKHDMIAUDIO_FLAG_CONNECTED | RKHDMIAUDIO_FLAG_AUDIO)) ? TRUE : FALSE;
+} // HdmiJackIsConnected
+
+//=============================================================================
+#pragma code_seg()
+BOOLEAN
+CMiniportTopology::HdmiJackPresenceDetect()
+{
+    return HdmiJackInterfaceAvailable();
+} // HdmiJackPresenceDetect
+
+//=============================================================================
+#pragma code_seg()
+VOID
+CMiniportTopology::HdmiJackGetSinkInfo
+(
+    _Out_ PKSJACK_SINK_INFORMATION SinkInfo
+)
+{
+    RK_HDMI_AUDIO_MSG status;
+    ULONG i;
+    ULONG nameLength;
+    BOOLEAN haveEld = FALSE;
+    ULONG reason;
+
+    RtlZeroMemory(SinkInfo, sizeof(*SinkInfo));
+    // The fields below read ELD bytes 5, 6, 16..19 and the name from byte 20
+    // whatever EldLength says, so clear the local copy first: those bytes stay
+    // 0 instead of depending on GetHdmiAudioStatus() clearing the message.
+    RtlZeroMemory(&status, sizeof(status));
+
+    reason = HDMIAUDIO_STATUS_NO_HARDWARE;
+    if (m_AdapterCommon)
+    {
+        reason = m_AdapterCommon->GetHdmiAudioStatus(&status);
+    }
+
+    // The connection type comes from the ELD the display driver built. Without
+    // an ELD, rockchip,hdmi-port decides: the adapter always fills in Port, and
+    // port 2 is DP0, so DP0 reports DisplayPort even before a display driver
+    // answers. Everything else reports HDMI.
+    if (reason == HDMIAUDIO_STATUS_AVAILABLE && status.EldLength != 0)
+    {
+        haveEld = TRUE;
+        SinkInfo->ConnType =
+            ((status.Eld[RKHDMIAUDIO_ELD_SAD_COUNT_CONN_TYPE] & RKHDMIAUDIO_ELD_CONN_TYPE_MASK) ==
+                RKHDMIAUDIO_ELD_CONN_TYPE_DP) ?
+            KSJACK_SINK_CONNECTIONTYPE_DISPLAYPORT : KSJACK_SINK_CONNECTIONTYPE_HDMI;
+    }
+    else if (status.Port == RKHDMIAUDIO_PORT_DP0)
+    {
+        SinkInfo->ConnType = KSJACK_SINK_CONNECTIONTYPE_DISPLAYPORT;
+    }
+    else
+    {
+        SinkInfo->ConnType = KSJACK_SINK_CONNECTIONTYPE_HDMI;
+    }
+
+    if (!haveEld)
+    {
+        return;
+    }
+
+    // Byte 16..19 carry the EDID manufacturer and product code, byte 6 the
+    // audio synchronisation delay, byte 5 the AI and HDCP capability bits.
+    nameLength = status.Eld[RKHDMIAUDIO_ELD_MNL] & RKHDMIAUDIO_ELD_MNL_MASK;
+    if (nameLength > MAX_SINK_DESCRIPTION_NAME_LENGTH)
+    {
+        nameLength = MAX_SINK_DESCRIPTION_NAME_LENGTH;
+    }
+
+    for (i = 0; i < nameLength; i++)
+    {
+        SinkInfo->SinkDescription[i] = (WCHAR)status.Eld[RKHDMIAUDIO_ELD_MONITOR_NAME_STRING + i];
+    }
+    SinkInfo->SinkDescriptionLength = (UCHAR)nameLength;
+
+    SinkInfo->ManufacturerId = (WORD)(((WORD)status.Eld[RKHDMIAUDIO_ELD_MANUFACTURER_NAME0] << 8) |
+        status.Eld[RKHDMIAUDIO_ELD_MANUFACTURER_NAME1]);
+    SinkInfo->ProductId = (WORD)(status.Eld[RKHDMIAUDIO_ELD_PRODUCT_CODE0] |
+        ((WORD)status.Eld[RKHDMIAUDIO_ELD_PRODUCT_CODE1] << 8));
+    SinkInfo->AudioLatency = (WORD)status.Eld[RKHDMIAUDIO_ELD_AUD_SYNCH_DELAY];
+    SinkInfo->HDCPCapable =
+        (status.Eld[RKHDMIAUDIO_ELD_SAD_COUNT_CONN_TYPE] & RKHDMIAUDIO_ELD_SUPPORTS_HDCP) ? TRUE : FALSE;
+    SinkInfo->AICapable =
+        (status.Eld[RKHDMIAUDIO_ELD_SAD_COUNT_CONN_TYPE] & RKHDMIAUDIO_ELD_SUPPORTS_AI) ? TRUE : FALSE;
+    // PortId stays zero: the interface message carries no video port LUID.
+} // HdmiJackGetSinkInfo
+
+//=============================================================================
+#pragma code_seg()
+VOID
+CMiniportTopology::HdmiJackGetContainerId
+(
+    _Out_ GUID *ContainerId
+)
+{
+    RK_HDMI_AUDIO_MSG status;
+
+    RtlZeroMemory(ContainerId, sizeof(*ContainerId));
+
+    if (m_AdapterCommon &&
+        m_AdapterCommon->GetHdmiAudioStatus(&status) == HDMIAUDIO_STATUS_AVAILABLE)
+    {
+        *ContainerId = status.ContainerId;
+    }
+} // HdmiJackGetContainerId
+
+//=============================================================================
+#pragma code_seg()
+VOID
+CMiniportTopology::JackInfoChanged()
+{
+    // Called from the display driver notification, so this is not pageable.
+    if (m_PortEvents)
+    {
+        GenerateEventList(
+            (GUID*)&KSEVENTSETID_PinCapsChange,
+            KSEVENT_PINCAPS_JACKINFOCHANGE,
+            TRUE,
+            KSPIN_TOPO_LINEOUT_DEST,
+            FALSE,
+            (ULONG)-1);
+    }
+} // JackInfoChanged
 
 //=============================================================================
 #pragma code_seg("PAGE")

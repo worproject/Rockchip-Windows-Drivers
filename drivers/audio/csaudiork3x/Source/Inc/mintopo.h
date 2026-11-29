@@ -73,6 +73,29 @@ public:
         _In_        DWORD                                       JackCapabilities
     );
     
+    // HDMI jack state. The topology miniport asks the adapter, which owns the
+    // callback object shared with the display driver, and receives a
+    // notification when the reported state changes. The property handlers in
+    // the filter project use these accessors so they do not depend on the
+    // interface message layout.
+    BOOLEAN HdmiJackInterfaceAvailable();
+
+    BOOLEAN HdmiJackIsConnected();
+
+    BOOLEAN HdmiJackPresenceDetect();
+
+    VOID HdmiJackGetSinkInfo
+    (
+        _Out_       PKSJACK_SINK_INFORMATION                    SinkInfo
+    );
+
+    VOID HdmiJackGetContainerId
+    (
+        _Out_       GUID                                       *ContainerId
+    );
+
+    VOID JackInfoChanged();
+
     PVOID GetDeviceContext() { return m_DeviceContext;  }
 };
 
