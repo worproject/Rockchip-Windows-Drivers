@@ -21,6 +21,20 @@ BOOL I2SInterrupt(PVOID pHW) {
     return hw->rk3x_irq();
 }
 
+static VOID RkHdmiAudioCallback(
+    PVOID CallbackContext,
+    PVOID Argument1,
+    PVOID Argument2
+) {
+    UNREFERENCED_PARAMETER(Argument2);
+
+    if (!CallbackContext || !Argument1) {
+        return;
+    }
+
+    ((CCsAudioRk3xHW*)CallbackContext)->HdmiAudioCalled((PRK_HDMI_AUDIO_MSG)Argument1);
+}
+
 //=============================================================================
 // CCsAudioRk3xHW
 //=============================================================================
@@ -59,6 +73,22 @@ Return Value:
     RtlZeroMemory(&this->outputStream, sizeof(this->outputStream));
     RtlZeroMemory(&this->inputStream, sizeof(this->inputStream));
 
+    this->hasHdmiPort = FALSE;
+    this->hdmiAudioPort = 0;
+    this->hdmiAudioCallback = NULL;
+    this->hdmiAudioCallbackObj = NULL;
+    KeInitializeSpinLock(&this->hdmiAudioLock);
+    RtlZeroMemory(&this->hdmiAudioStatus, sizeof(this->hdmiAudioStatus));
+    this->hdmiAudioJackContext = NULL;
+    this->hdmiAudioJackNotify = NULL;
+    this->hdmiAudioDisplayPresent = FALSE;
+    this->hdmiAudioDroppedSize = 0;
+    this->hdmiAudioDroppedVersion = 0;
+    this->hdmiAudioDroppedType = 0;
+    this->hdmiAudioDroppedEld = 0;
+    this->hdmiAudioDroppedPort = 0;
+    this->hdmiAudioQueryUnanswered = 0;
+
     m_rkdspInterface = *RKdspInterface;
     m_wdfDevice = wdfDevice;
 
@@ -68,6 +98,17 @@ Return Value:
         PRK_TPLG rawSofTplg = (PRK_TPLG)tplgInfo.rkTplg;
         if (rawSofTplg->magic == RKTPLG_MAGIC) {
             RtlCopyMemory(&this->rkTPLG, tplgInfo.rkTplg, min(tplgInfo.rkTplgSz, sizeof(RK_TPLG)));
+
+            // rockchip,hdmi-port is appended at the end of the structure. An
+            // older bus driver reports the length of the legacy structure, so
+            // the reported size tells whether the field exists. The port is
+            // 0 = hdmi0, 1 = hdmi1, 2 = DP0; the value beyond the third port
+            // is not a port this driver serves.
+            if (tplgInfo.rkTplgSz >= offsetof(RK_TPLG, hdmi_port) + sizeof(UINT32) &&
+                this->rkTPLG.hdmi_port <= 2) {
+                this->hasHdmiPort = TRUE;
+                this->hdmiAudioPort = this->rkTPLG.hdmi_port;
+            }
         }
         this->rkTPLG.magic = RKTPLG_MAGIC;
         this->rkTPLG.length = sizeof(RK_TPLG);
@@ -91,13 +132,246 @@ bool CCsAudioRk3xHW::ResourcesValidated() {
         if (!NT_SUCCESS(this->CSAudioAPIInit()))
             return false;
     }
+    else if (this->hasHdmiPort && strcmp(this->rkTPLG.audio_tplg, HDMI_TPLG) == 0) {
+        // The interface is optional. When the display driver is not present,
+        // the endpoint still plays basic audio and reports itself connected.
+        this->HdmiAudioInit();
+    }
 
     return true;
+}
+
+NTSTATUS CCsAudioRk3xHW::HdmiAudioInit() {
+    NTSTATUS status;
+    UNICODE_STRING callbackName;
+    OBJECT_ATTRIBUTES attributes;
+    RK_HDMI_AUDIO_MSG basicStatus;
+    KIRQL oldIrql;
+
+    RtlInitUnicodeString(&callbackName, RKHDMIAUDIO_CALLBACK_NAME);
+    InitializeObjectAttributes(&attributes,
+        &callbackName,
+        OBJ_KERNEL_HANDLE | OBJ_OPENIF | OBJ_CASE_INSENSITIVE | OBJ_PERMANENT,
+        NULL,
+        NULL);
+
+    status = ExCreateCallback(&this->hdmiAudioCallback, &attributes, TRUE, TRUE);
+    if (!NT_SUCCESS(status)) {
+        DbgPrint("Error creating RkHdmiAudio callback object - 0x%x\n", status);
+        return status;
+    }
+
+    this->hdmiAudioCallbackObj = ExRegisterCallback(this->hdmiAudioCallback,
+        (PCALLBACK_FUNCTION)RkHdmiAudioCallback,
+        this);
+    if (!this->hdmiAudioCallbackObj) {
+        status = STATUS_NO_CALLBACK_ACTIVE;
+        DbgPrint("Error registering RkHdmiAudio callback\n");
+        ObDereferenceObject(this->hdmiAudioCallback);
+        this->hdmiAudioCallback = NULL;
+        return status;
+    }
+
+    // Until the display driver answers, report the basic playback state so
+    // that a query before the first status message returns defined content.
+    // Only a successful registration sets this, so a failed init leaves Flags
+    // clear.
+    RtlZeroMemory(&basicStatus, sizeof(basicStatus));
+    basicStatus.Size = (ULONG)sizeof(basicStatus);
+    basicStatus.Version = RKHDMIAUDIO_VERSION;
+    basicStatus.Type = RKHDMIAUDIO_TYPE_STATUS;
+    basicStatus.Port = this->hdmiAudioPort;
+    basicStatus.Flags = RKHDMIAUDIO_FLAG_CONNECTED;
+
+    KeAcquireSpinLock(&this->hdmiAudioLock, &oldIrql);
+    RtlCopyMemory(&this->hdmiAudioStatus, &basicStatus, sizeof(basicStatus));
+    KeReleaseSpinLock(&this->hdmiAudioLock, oldIrql);
+
+    this->HdmiAudioQuery();
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS CCsAudioRk3xHW::HdmiAudioDeinit() {
+    if (this->hdmiAudioDroppedSize || this->hdmiAudioDroppedVersion ||
+        this->hdmiAudioDroppedType || this->hdmiAudioDroppedEld ||
+        this->hdmiAudioDroppedPort) {
+        DbgPrint("HDMI audio messages dropped on port %lu: size %lu, version %lu, type %lu, ELD %lu, other port %lu\n",
+            this->hdmiAudioPort,
+            (ULONG)this->hdmiAudioDroppedSize,
+            (ULONG)this->hdmiAudioDroppedVersion,
+            (ULONG)this->hdmiAudioDroppedType,
+            (ULONG)this->hdmiAudioDroppedEld,
+            (ULONG)this->hdmiAudioDroppedPort);
+    }
+
+    if (this->hdmiAudioCallbackObj) {
+        ExUnregisterCallback(this->hdmiAudioCallbackObj);
+        this->hdmiAudioCallbackObj = NULL;
+    }
+
+    if (this->hdmiAudioCallback) {
+        ObDereferenceObject(this->hdmiAudioCallback);
+        this->hdmiAudioCallback = NULL;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+void CCsAudioRk3xHW::HdmiAudioQuery() {
+    RK_HDMI_AUDIO_MSG msg;
+
+    RtlZeroMemory(&msg, sizeof(msg));
+    msg.Size = (ULONG)sizeof(msg);
+    msg.Version = RKHDMIAUDIO_VERSION;
+    msg.Type = RKHDMIAUDIO_TYPE_QUERY;
+    msg.Port = this->hdmiAudioPort;
+
+    ExNotifyCallback(this->hdmiAudioCallback, &msg, NULL);
+
+    // The display driver answers by filling this buffer and setting Type to
+    // RKHDMIAUDIO_TYPE_STATUS. Without an answer the endpoint keeps the basic
+    // behaviour: it reports itself connected and plays basic audio.
+    if (msg.Type == RKHDMIAUDIO_TYPE_STATUS) {
+        this->HdmiAudioCalled(&msg);
+    }
+    else {
+        // The audio driver creates the callback object with Create = TRUE, so
+        // an existing object only means that this driver set it up. No status
+        // proves that a display driver is present, so the endpoint uses the
+        // basic connected state until one answers or sends a status message.
+        this->hdmiAudioDisplayPresent = FALSE;
+
+        if (InterlockedIncrement(&this->hdmiAudioQueryUnanswered) == 1) {
+            DbgPrint("No display driver answered the HDMI audio query for port %lu\n",
+                this->hdmiAudioPort);
+        }
+    }
+}
+
+void CCsAudioRk3xHW::HdmiAudioSetJackNotify(_In_opt_ PVOID Context, _In_opt_ PHDMIAUDIO_JACK_NOTIFY Notify) {
+    // Called once while the hardware object is created, before the callback
+    // object exists, so no lock is needed to publish these two fields.
+    this->hdmiAudioJackContext = Context;
+    this->hdmiAudioJackNotify = Notify;
+}
+
+BOOLEAN CCsAudioRk3xHW::HdmiAudioReady() {
+    return (this->hdmiAudioCallback != NULL);
+}
+
+BOOLEAN CCsAudioRk3xHW::HdmiAudioDisplayPresent() {
+    return this->hdmiAudioDisplayPresent;
+}
+
+void CCsAudioRk3xHW::HdmiAudioCalled(PRK_HDMI_AUDIO_MSG Msg) {
+    RK_HDMI_AUDIO_MSG localMsg;
+    RK_HDMI_AUDIO_MSG previousMsg;
+    KIRQL oldIrql;
+    BOOLEAN changed;
+
+    if (!Msg) {
+        if (InterlockedIncrement(&this->hdmiAudioDroppedSize) == 1) {
+            DbgPrint("HDMI audio message dropped on port %lu: no message\n",
+                this->hdmiAudioPort);
+        }
+        return;
+    }
+
+    // Size is checked before any other field is read. A shorter message may
+    // still carry the fields this driver uses; the rest is treated as absent.
+    if (Msg->Size < offsetof(RK_HDMI_AUDIO_MSG, Eld)) {
+        if (InterlockedIncrement(&this->hdmiAudioDroppedSize) == 1) {
+            DbgPrint("HDMI audio message dropped on port %lu: size %lu\n",
+                this->hdmiAudioPort,
+                Msg->Size);
+        }
+        return;
+    }
+
+    RtlZeroMemory(&localMsg, sizeof(localMsg));
+    RtlCopyMemory(&localMsg, Msg, min(Msg->Size, (ULONG)sizeof(localMsg)));
+
+    if (localMsg.Version != RKHDMIAUDIO_VERSION) {
+        if (InterlockedIncrement(&this->hdmiAudioDroppedVersion) == 1) {
+            DbgPrint("HDMI audio message dropped on port %lu: version %lu\n",
+                this->hdmiAudioPort,
+                localMsg.Version);
+        }
+        return;
+    }
+
+    // A query is the normal request this driver sends through the same
+    // callback object; the callback receives its own copy and ignores it.
+    if (localMsg.Type == RKHDMIAUDIO_TYPE_QUERY) {
+        return;
+    }
+
+    // Unknown message types are ignored; only status messages update the
+    // state. A query is answered by the driver that receives it, not here.
+    if (localMsg.Type != RKHDMIAUDIO_TYPE_STATUS) {
+        if (InterlockedIncrement(&this->hdmiAudioDroppedType) == 1) {
+            DbgPrint("HDMI audio message dropped on port %lu: type %lu\n",
+                this->hdmiAudioPort,
+                localMsg.Type);
+        }
+        return;
+    }
+
+    // Every registered callback receives every status message, including the
+    // ones for the other ports. Only the first one is logged.
+    if (localMsg.Port != this->hdmiAudioPort) {
+        if (InterlockedIncrement(&this->hdmiAudioDroppedPort) == 1) {
+            DbgPrint("HDMI audio message for port %lu ignored on port %lu\n",
+                localMsg.Port,
+                this->hdmiAudioPort);
+        }
+        return;
+    }
+
+    if (localMsg.EldLength > RKHDMIAUDIO_ELD_MAX) {
+        if (InterlockedIncrement(&this->hdmiAudioDroppedEld) == 1) {
+            DbgPrint("HDMI audio message dropped on port %lu: ELD length %lu\n",
+                this->hdmiAudioPort,
+                localMsg.EldLength);
+        }
+        return;
+    }
+
+    KeAcquireSpinLock(&this->hdmiAudioLock, &oldIrql);
+    RtlCopyMemory(&previousMsg, &this->hdmiAudioStatus, sizeof(previousMsg));
+    RtlCopyMemory(&this->hdmiAudioStatus, &localMsg, sizeof(localMsg));
+    this->hdmiAudioDisplayPresent = TRUE;
+    KeReleaseSpinLock(&this->hdmiAudioLock, oldIrql);
+
+    // The jack information change event is raised only when the reported
+    // state changes. The callback runs outside every driver lock.
+    changed = (previousMsg.Flags != localMsg.Flags) ||
+        (previousMsg.EldLength != localMsg.EldLength) ||
+        (localMsg.EldLength != 0 &&
+            !RtlEqualMemory(previousMsg.Eld, localMsg.Eld, localMsg.EldLength)) ||
+        !RtlEqualMemory(&previousMsg.ContainerId, &localMsg.ContainerId, sizeof(GUID));
+
+    if (changed && this->hdmiAudioJackNotify) {
+        this->hdmiAudioJackNotify(this->hdmiAudioJackContext);
+    }
+}
+
+void CCsAudioRk3xHW::GetHdmiAudioStatus(_Out_ PRK_HDMI_AUDIO_MSG Msg) {
+    KIRQL oldIrql;
+
+    if (!Msg) {
+        return;
+    }
+
+    KeAcquireSpinLock(&this->hdmiAudioLock, &oldIrql);
+    RtlCopyMemory(Msg, &this->hdmiAudioStatus, sizeof(this->hdmiAudioStatus));
+    KeReleaseSpinLock(&this->hdmiAudioLock, oldIrql);
 }
 
 CCsAudioRk3xHW::~CCsAudioRk3xHW() {
     this->m_rkdspInterface.UnregisterInterrupt(this->m_rkdspInterface.Context);
 
+    this->HdmiAudioDeinit();
     this->CSAudioAPIDeinit();
 }
 

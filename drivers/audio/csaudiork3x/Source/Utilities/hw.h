@@ -76,6 +76,11 @@ struct rk_stream {
 
 #include "adsp.h"
 
+// Called by the hardware object after the display driver sent a status message
+// that differs from the previous one. It runs at PASSIVE_LEVEL, outside the
+// driver's locks, so the callee may generate KS events.
+typedef VOID (*PHDMIAUDIO_JACK_NOTIFY)(PVOID Context);
+
 #define JACK_TPLG "i2s-jack"
 #define HDMI_TPLG "hdmi"
 #define DP_TPLG "dp"
@@ -126,10 +131,40 @@ protected:
 public:
     RK_TPLG rkTPLG;
     BOOLEAN isJack;
+    BOOLEAN hasHdmiPort;        // rkTPLG.hdmi_port was supplied by the bus driver
+    ULONG hdmiAudioPort;
 
 protected:
     struct rk_stream outputStream;
     struct rk_stream inputStream;
+
+    PCALLBACK_OBJECT hdmiAudioCallback;
+    PVOID hdmiAudioCallbackObj;
+    KSPIN_LOCK hdmiAudioLock;
+    RK_HDMI_AUDIO_MSG hdmiAudioStatus;
+
+    // Reports a changed status to the audio topology, which raises the jack
+    // information change event. Set before the callback object is registered.
+    PVOID hdmiAudioJackContext;
+    PHDMIAUDIO_JACK_NOTIFY hdmiAudioJackNotify;
+
+    // TRUE after a status message was received from a registered display
+    // driver. The audio driver creates the callback object itself, so the
+    // object alone does not prove that the display driver is present.
+    BOOLEAN hdmiAudioDisplayPresent;
+
+    // Messages dropped before they could update the status. The first one of
+    // each kind is logged, the rest are only counted and summed on teardown.
+    LONG hdmiAudioDroppedSize;
+    LONG hdmiAudioDroppedVersion;
+    LONG hdmiAudioDroppedType;
+    LONG hdmiAudioDroppedEld;
+    LONG hdmiAudioDroppedPort;
+    LONG hdmiAudioQueryUnanswered;
+
+    NTSTATUS HdmiAudioInit();
+    NTSTATUS HdmiAudioDeinit();
+    VOID HdmiAudioQuery();
 
     UINT32 i2s_read32(UINT32 reg);
     void i2s_write32(UINT32 reg, UINT32 val);
@@ -155,6 +190,12 @@ public:
     NTSTATUS rk3x_play(eDeviceType deviceType);
     NTSTATUS rk3x_stop(eDeviceType deviceType);
     NTSTATUS rk3x_current_position(eDeviceType deviceType, UINT32* linkPos, UINT64* linearPos);
+
+    VOID HdmiAudioCalled(PRK_HDMI_AUDIO_MSG Msg);
+    VOID GetHdmiAudioStatus(_Out_ PRK_HDMI_AUDIO_MSG Msg);
+    VOID HdmiAudioSetJackNotify(_In_opt_ PVOID Context, _In_opt_ PHDMIAUDIO_JACK_NOTIFY Notify);
+    BOOLEAN HdmiAudioReady();
+    BOOLEAN HdmiAudioDisplayPresent();
     
     void                        MixerReset();
     BOOL                        bGetDevSpecific();

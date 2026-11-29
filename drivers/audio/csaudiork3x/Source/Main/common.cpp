@@ -40,6 +40,15 @@ private:
     PCCsAudioRk3xHW        m_pHW;                  // HW object
     PPORTCLSETWHELPER       m_pPortClsEtwHelper;
 
+    // The HDMI topology miniport is kept referenced while it is registered
+    // for jack change events, so a status message cannot notify a miniport
+    // that is being torn down.
+    KSPIN_LOCK              m_HdmiJackLock;
+    PUNKNOWN                m_HdmiJackClient;
+    PVOID                   m_HdmiJackContext;
+    PHDMIAUDIO_JACK_NOTIFY  m_HdmiJackNotify;
+    LONG                    m_HdmiAudioFallbackCount;
+
     DWORD                   m_dwIdleRequests;
 
     //=====================================================================
@@ -94,6 +103,22 @@ private:
         _Out_ BOOLEAN* isJack
     );
 
+    STDMETHODIMP_(ULONG) GetHdmiAudioStatus(
+        _Out_ PRK_HDMI_AUDIO_MSG Msg
+    );
+
+    STDMETHODIMP_(void) RegisterHdmiAudioJackClient(
+        _In_ PUNKNOWN Client,
+        _In_ PVOID Context,
+        _In_ PHDMIAUDIO_JACK_NOTIFY Notify
+    );
+
+    VOID CloseHdmiAudioJackClient();
+
+public:
+    VOID HdmiAudioJackChanged();
+
+private:
     STDMETHODIMP_(BOOL)     bDevSpecificRead();
 
     STDMETHODIMP_(void)     bDevSpecificWrite
@@ -268,6 +293,12 @@ private:
     );
 };
 
+// Adapter common is the context of the hardware object's jack notification.
+static VOID HdmiAudioJackChangedThunk(PVOID Context)
+{
+    ((CAdapterCommon*)Context)->HdmiAudioJackChanged();
+}
+
 typedef struct _MINIPAIR_UNKNOWN
 {
     LIST_ENTRY              ListEntry;
@@ -400,6 +431,8 @@ Return Value:
 {
     PAGED_CODE();
     DPF_ENTER(("[CAdapterCommon::~CAdapterCommon]"));
+
+    CloseHdmiAudioJackClient();
 
     if (m_pHW)
     {
@@ -538,6 +571,12 @@ Return Value:
     m_pHW                   = NULL;
     m_pPortClsEtwHelper     = NULL;
 
+    KeInitializeSpinLock(&m_HdmiJackLock);
+    m_HdmiJackClient        = NULL;
+    m_HdmiJackContext       = NULL;
+    m_HdmiJackNotify        = NULL;
+    m_HdmiAudioFallbackCount = 0;
+
     InitializeListHead(&m_SubdeviceCache);
 
     //
@@ -582,6 +621,11 @@ Return Value:
         ntStatus = STATUS_INSUFFICIENT_RESOURCES;
     }
     IF_FAILED_JUMP(ntStatus, Done);
+
+    // The hardware object notifies this adapter when the display driver reports
+    // a changed jack state. The adapter outlives the hardware object, so the
+    // context stays valid for the whole callback lifetime.
+    m_pHW->HdmiAudioSetJackNotify(this, &HdmiAudioJackChangedThunk);
 
     if (!m_pHW->ResourcesValidated())
     {
@@ -887,6 +931,144 @@ CAdapterCommon::GetTopology(
         return m_pHW->rkTPLG.audio_tplg;
     }
     return "";
+}
+
+//=============================================================================
+#pragma code_seg()
+STDMETHODIMP_(ULONG)
+CAdapterCommon::GetHdmiAudioStatus(
+    _Out_ PRK_HDMI_AUDIO_MSG Msg
+) {
+    ULONG reason;
+
+    if (Msg)
+    {
+        RtlZeroMemory(Msg, sizeof(*Msg));
+
+        // The port comes from the ACPI node (rockchip,hdmi-port) and does not
+        // depend on a display driver answer. The topology uses it to tell DP0
+        // from the two HDMI ports on the paths below that return early.
+        if (m_pHW)
+        {
+            Msg->Port = m_pHW->hdmiAudioPort;
+        }
+    }
+
+    if (!m_pHW)
+    {
+        reason = HDMIAUDIO_STATUS_NO_HARDWARE;
+    }
+    else if (!m_pHW->hasHdmiPort)
+    {
+        reason = HDMIAUDIO_STATUS_NO_PORT;
+    }
+    else if (strcmp(m_pHW->rkTPLG.audio_tplg, HDMI_TPLG) != 0)
+    {
+        reason = HDMIAUDIO_STATUS_NOT_HDMI;
+    }
+    else if (!m_pHW->HdmiAudioReady())
+    {
+        reason = HDMIAUDIO_STATUS_NO_CALLBACK;
+    }
+    else if (!m_pHW->HdmiAudioDisplayPresent())
+    {
+        reason = HDMIAUDIO_STATUS_NO_DISPLAY;
+    }
+    else
+    {
+        if (Msg)
+        {
+            m_pHW->GetHdmiAudioStatus(Msg);
+        }
+        return HDMIAUDIO_STATUS_AVAILABLE;
+    }
+
+    // Log the reason once; the jack then reports itself connected without ELD.
+    if (InterlockedIncrement(&m_HdmiAudioFallbackCount) == 1)
+    {
+        DbgPrint("HDMI audio status not available (reason %lu, topology %s), jack reported as connected\n",
+            reason,
+            m_pHW ? m_pHW->rkTPLG.audio_tplg : "");
+    }
+
+    return reason;
+}
+
+//=============================================================================
+#pragma code_seg()
+STDMETHODIMP_(void)
+CAdapterCommon::RegisterHdmiAudioJackClient(
+    _In_ PUNKNOWN Client,
+    _In_ PVOID Context,
+    _In_ PHDMIAUDIO_JACK_NOTIFY Notify
+) {
+    KIRQL oldIrql;
+    PUNKNOWN previous;
+
+    if (!Client || !Notify)
+    {
+        return;
+    }
+
+    KeAcquireSpinLock(&m_HdmiJackLock, &oldIrql);
+    previous = m_HdmiJackClient;
+    m_HdmiJackClient = Client;
+    m_HdmiJackClient->AddRef();
+    m_HdmiJackContext = Context;
+    m_HdmiJackNotify = Notify;
+    KeReleaseSpinLock(&m_HdmiJackLock, oldIrql);
+
+    SAFE_RELEASE(previous);
+}
+
+//=============================================================================
+#pragma code_seg()
+VOID
+CAdapterCommon::HdmiAudioJackChanged() {
+    KIRQL oldIrql;
+    PUNKNOWN client = NULL;
+    PVOID context = NULL;
+    PHDMIAUDIO_JACK_NOTIFY notify = NULL;
+
+    // Take a reference while the lock is held so the miniport cannot be
+    // destroyed between reading the client and calling it.
+    KeAcquireSpinLock(&m_HdmiJackLock, &oldIrql);
+    client = m_HdmiJackClient;
+    if (client)
+    {
+        client->AddRef();
+        context = m_HdmiJackContext;
+        notify = m_HdmiJackNotify;
+    }
+    KeReleaseSpinLock(&m_HdmiJackLock, oldIrql);
+
+    if (client)
+    {
+        if (notify)
+        {
+            notify(context);
+        }
+        client->Release();
+    }
+}
+
+//=============================================================================
+#pragma code_seg("PAGE")
+VOID
+CAdapterCommon::CloseHdmiAudioJackClient() {
+    KIRQL oldIrql;
+    PUNKNOWN client;
+
+    PAGED_CODE();
+
+    KeAcquireSpinLock(&m_HdmiJackLock, &oldIrql);
+    client = m_HdmiJackClient;
+    m_HdmiJackClient = NULL;
+    m_HdmiJackContext = NULL;
+    m_HdmiJackNotify = NULL;
+    KeReleaseSpinLock(&m_HdmiJackLock, oldIrql);
+
+    SAFE_RELEASE(client);
 }
 
 //=============================================================================
@@ -2019,6 +2201,7 @@ CAdapterCommon::Cleanup()
 {
     PAGED_CODE();
     DPF_ENTER(("[CAdapterCommon::Cleanup]"));
+    CloseHdmiAudioJackClient();
     EmptySubdeviceCache();
 }
 

@@ -16,6 +16,25 @@ Abstract:
 
 #define HNSTIME_PER_MILLISECOND 10000
 
+// The HDMI audio interface message is defined in Utilities/adsp.h. Common.h
+// only passes pointers to it; the tag is declared here so the audio filter
+// projects do not depend on the bus interface header.
+struct _RK_HDMI_AUDIO_MSG;
+typedef struct _RK_HDMI_AUDIO_MSG RK_HDMI_AUDIO_MSG, *PRK_HDMI_AUDIO_MSG;
+
+// Availability of the display driver interface that carries the HDMI jack
+// state. HDMIAUDIO_STATUS_AVAILABLE means the fields of the message are valid.
+#define HDMIAUDIO_STATUS_AVAILABLE   0
+#define HDMIAUDIO_STATUS_NO_HARDWARE 1  // the adapter has no hardware object
+#define HDMIAUDIO_STATUS_NO_PORT     2  // the bus driver did not supply rockchip,hdmi-port
+#define HDMIAUDIO_STATUS_NO_CALLBACK 3  // this driver failed to register its own callback object
+#define HDMIAUDIO_STATUS_NOT_HDMI    4  // the I2S topology is not "hdmi"
+#define HDMIAUDIO_STATUS_NO_DISPLAY  5  // no display driver answered yet
+
+// Called after the HDMI jack state changed. The context is the topology
+// miniport, the call runs at PASSIVE_LEVEL outside every driver lock.
+typedef VOID (*PHDMIAUDIO_JACK_NOTIFY)(PVOID Context);
+
 //=============================================================================
 // Macros
 //=============================================================================
@@ -305,6 +324,20 @@ DECLARE_INTERFACE_(IAdapterCommon, IUnknown)
         (
             THIS_
             _Out_ BOOLEAN *isJack
+        ) PURE;
+
+    STDMETHOD_(ULONG, GetHdmiAudioStatus)
+        (
+            THIS_
+            _Out_ PRK_HDMI_AUDIO_MSG   Msg
+        ) PURE;
+
+    STDMETHOD_(VOID, RegisterHdmiAudioJackClient)
+        (
+            THIS_
+            _In_ PUNKNOWN               Client,
+            _In_ PVOID                  Context,
+            _In_ PHDMIAUDIO_JACK_NOTIFY Notify
         ) PURE;
 
     STDMETHOD_(BOOL,            bDevSpecificRead)
