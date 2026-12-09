@@ -33,6 +33,7 @@ static NTSTATUS AllocThreads(PPL330DMA_CONTEXT pDevice) {
 	for (UINT8 i = 0; i < chans; i++) {
 		PPL330DMA_THREAD Thread = &pDevice->Channels[i];
 		Thread->Id = i;
+		Thread->PeriphReq = i;
 		Thread->Device = pDevice;
 		Thread->ev = i;
 		ResetThread(Thread);
@@ -94,15 +95,33 @@ void FreeResources(PPL330DMA_CONTEXT pDevice) {
 PPL330DMA_THREAD GetHandle(PPL330DMA_CONTEXT pDevice, int Idx) {
 	if (!pDevice)
 		return NULL;
+
+	/* Idx selects what to allocate:
+	 * -1               : any free channel; request line stays the channel
+	 *                    number (legacy behavior);
+	 * 0..NumChan-1     : that exact channel; request line == Idx == channel
+	 *                    number (legacy behavior);
+	 * NumChan..31      : first free channel; request line == Idx, so a user
+	 *                    can claim a peripheral request line above the channel
+	 *                    count (PL330 has up to PL330_MAX_PERI request lines);
+	 * anything else    : NULL. */
+	if (Idx != -1 && (Idx < 0 || Idx >= PL330_MAX_PERI))
+		return NULL;
+
 	for (UINT32 i = 0; i < pDevice->Config.NumChan; i++) {
 		if (!pDevice->Channels[i].Free) {
 			continue;
 		}
-		if (i == (UINT32)Idx || Idx == -1) {
-			Pl330DmaPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "Setting Channel 0x%llx to be used\n", &pDevice->Channels[i]);
-			pDevice->Channels[i].Free = FALSE;
-			return &pDevice->Channels[i];
+		/* An explicit request below the channel count must match that exact
+		 * channel; -1 and request lines above the channel count take the
+		 * first free channel. */
+		if (Idx >= 0 && Idx < (int)pDevice->Config.NumChan && i != (UINT32)Idx) {
+			continue;
 		}
+		Pl330DmaPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "Setting Channel 0x%llx to be used\n", &pDevice->Channels[i]);
+		pDevice->Channels[i].Free = FALSE;
+		pDevice->Channels[i].PeriphReq = (Idx >= 0) ? (UINT8)Idx : pDevice->Channels[i].Id;
+		return &pDevice->Channels[i];
 	}
 	return NULL;
 }

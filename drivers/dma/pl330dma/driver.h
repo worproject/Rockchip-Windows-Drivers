@@ -75,6 +75,11 @@ typedef struct _PL330DMA_THREAD_CALLBACK {
 
 typedef struct _PL330DMA_THREAD {
     UINT8 Id;
+    /* Peripheral request line addressed by this channel's transfer program
+     * (WFP/FLUSHP/LDP/STP). Defaults to Id; GetHandle sets it to the
+     * requested number when a caller claims a request line at or above the
+     * channel count. */
+    UINT8 PeriphReq;
     int ev;
     /* If the channel isn't in use yet */
     BOOLEAN Free;
