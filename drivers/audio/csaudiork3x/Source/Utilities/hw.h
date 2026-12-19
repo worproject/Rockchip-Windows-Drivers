@@ -126,6 +126,7 @@ protected:
 public:
     RK_TPLG rkTPLG;
     BOOLEAN isJack;
+    BOOLEAN isSpdif;            // MMIO window is a Rockchip SPDIF TX block (e.g. SPDIF2 -> DP0)
 
 protected:
     struct rk_stream outputStream;
