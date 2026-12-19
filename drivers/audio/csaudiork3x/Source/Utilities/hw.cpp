@@ -59,6 +59,8 @@ Return Value:
     RtlZeroMemory(&this->outputStream, sizeof(this->outputStream));
     RtlZeroMemory(&this->inputStream, sizeof(this->inputStream));
 
+    this->isJack = FALSE;
+
     m_rkdspInterface = *RKdspInterface;
     m_wdfDevice = wdfDevice;
 
@@ -151,7 +153,7 @@ NTSTATUS CCsAudioRk3xHW::rk3x_init() {
     //write defaults
     i2s_write32(I2S_TXCR, 0x7200000f);
     i2s_write32(I2S_RXCR, 0x01c8000f);
-    i2s_write32(I2S_CKR, 0x00001f1f);
+    i2s_write32(I2S_CKR, this->isJack ? 0x00001f1f : 0x0000001f);
     i2s_write32(I2S_DMACR, 0x001f0000);
     i2s_write32(I2S_INTCR, 0x01f00000);
     i2s_write32(I2S_TDM_TXCR, 0x00003eff);
@@ -179,9 +181,21 @@ NTSTATUS CCsAudioRk3xHW::rk3x_init() {
     i2s_update32(I2S_CLKDIV,
         I2S_CLKDIV_TXM_MASK | I2S_CLKDIV_RXM_MASK,
         I2S_CLKDIV_TXM(4) | I2S_CLKDIV_RXM(4));
-    i2s_update32(I2S_CKR,
-        I2S_CKR_TSD_MASK | I2S_CKR_RSD_MASK,
-        I2S_CKR_TSD(64) | I2S_CKR_RSD(64));
+    if (this->isJack) {
+        i2s_update32(I2S_CKR,
+            I2S_CKR_TSD_MASK | I2S_CKR_RSD_MASK,
+            I2S_CKR_TSD(64) | I2S_CKR_RSD(64));
+    }
+    else {
+        // RK3588 I2S4/I2S8 (DP0/DP1, master TX only) widen I2S_CKR.TSD to 9 bits
+        // [8:0] (reset 0x00003e1f, [17:9] RO 0x1f). Writing RSD(64) into [15:8]
+        // sets bit 8 and turns TSD from 64 (0x03f) into 320 (0x13f), slowing LRCK
+        // by 5x to 9.6 kHz. Non-jack topologies (HDMI/DP) are playback-only, so
+        // clear [15:8] and program only TSD.
+        i2s_update32(I2S_CKR,
+            I2S_CKR_TSD_MASK | I2S_CKR_RSD_MASK,
+            I2S_CKR_TSD(64));
+    }
 
     i2s_update32(I2S_TXCR,
         I2S_TXCR_VDW_MASK | I2S_TXCR_CSR_MASK,
