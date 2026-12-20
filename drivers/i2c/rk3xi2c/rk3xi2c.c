@@ -285,6 +285,11 @@ Status
 	NTSTATUS status = STATUS_SUCCESS;
 	PRK3XI2C_CONTEXT pDevice = GetDeviceContext(FxDevice);
 
+	/* Discard stale controller interrupts before KMDF enables the interrupt. */
+	pDevice->interruptMask = 0;
+	write32(pDevice, REG_IEN, 0);
+	write32(pDevice, REG_IPD, REG_INT_ALL);
+
 	UINT32 version = (read32(pDevice, REG_CON) & (0xff << 16)) >> 16;
     UNREFERENCED_PARAMETER(version);
 	Rk3xI2CPrint(DEBUG_LEVEL_INFO, DBG_INIT,

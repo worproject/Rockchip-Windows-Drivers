@@ -3,6 +3,35 @@
 static ULONG Rk3xI2CDebugLevel = 100;
 static ULONG Rk3xI2CDebugCatagories = DBG_INIT || DBG_PNP || DBG_IOCTL;
 
+typedef struct {
+	UINT32 reg;
+	UINT32 value;
+	BOOLEAN ready;
+} RK3XI2C_STEP;
+
+/* The caller holds the interrupt lock. */
+static void rk3x_i2c_set_interrupt_mask(PRK3XI2C_CONTEXT pDevice, UINT32 mask)
+{
+	pDevice->interruptMask = mask;
+	write32(pDevice, REG_IEN, mask);
+}
+
+static UINT32 rk3x_i2c_get_interrupt_mask(enum rk3x_i2c_state state)
+{
+	switch (state) {
+	case STATE_START:
+		return REG_INT_START;
+	case STATE_WRITE:
+		return REG_INT_MBTF | REG_INT_NAKRCV;
+	case STATE_READ:
+		return REG_INT_MBRF | REG_INT_NAKRCV;
+	case STATE_STOP:
+		return REG_INT_STOP;
+	default:
+		return 0;
+	}
+}
+
 /* Reset all interrupt pending bits */
 static inline void rk3x_i2c_clean_ipd(PRK3XI2C_CONTEXT pDevice)
 {
@@ -16,7 +45,7 @@ static void rk3x_i2c_start(PRK3XI2C_CONTEXT pDevice)
 {
 	UINT32 val = read32(pDevice, REG_CON) & REG_CON_TUNING_MASK;
 
-	write32(pDevice, REG_IEN, REG_INT_START);
+	rk3x_i2c_set_interrupt_mask(pDevice, rk3x_i2c_get_interrupt_mask(STATE_START));
 
 	/* enable adapter with correct mode, send START condition */
 	val |= REG_CON_EN | REG_CON_MOD(pDevice->mode) | REG_CON_START;
@@ -31,7 +60,7 @@ static void rk3x_i2c_start(PRK3XI2C_CONTEXT pDevice)
  * rk3x_i2c_stop - Generate a STOP condition, which triggers a REG_INT_STOP interrupt.
  * @error: Error code to return in rk3x_i2c_xfer
  */
-static void rk3x_i2c_stop(PRK3XI2C_CONTEXT pDevice, NTSTATUS status)
+static void rk3x_i2c_stop(PRK3XI2C_CONTEXT pDevice, NTSTATUS status, RK3XI2C_STEP *step)
 {
 	unsigned int ctrl;
 
@@ -41,14 +70,13 @@ static void rk3x_i2c_stop(PRK3XI2C_CONTEXT pDevice, NTSTATUS status)
 	pDevice->transactionStatus = status;
 
 	if (pDevice->isLastMsg) {
-		/* Enable stop interrupt */
-		write32(pDevice, REG_IEN, REG_INT_STOP);
-
 		pDevice->state = STATE_STOP;
 
 		ctrl = read32(pDevice, REG_CON);
 		ctrl |= REG_CON_STOP;
-		write32(pDevice, REG_CON, ctrl);
+		step->reg = REG_CON;
+		step->value = ctrl;
+		step->ready = TRUE;
 	}
 	else {
 		/* Signal rk3x_i2c_xfer to start the next message. */
@@ -65,14 +93,13 @@ static void rk3x_i2c_stop(PRK3XI2C_CONTEXT pDevice, NTSTATUS status)
 
 		/* signal that we are finished with the current msg */
 		Rk3xI2CPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "%s: Signal complete\n", __func__);
-		WdfInterruptQueueDpcForIsr(pDevice->Interrupt);
 	}
 }
 
 /**
  * rk3x_i2c_prepare_read - Setup a read according to i2c->msg
  */
-static void rk3x_i2c_prepare_read(PRK3XI2C_CONTEXT pDevice)
+static void rk3x_i2c_prepare_read(PRK3XI2C_CONTEXT pDevice, RK3XI2C_STEP *step)
 {
 	size_t len = pDevice->currentDescriptor.TransferLength - pDevice->processed;
 	UINT32 con;
@@ -98,13 +125,15 @@ static void rk3x_i2c_prepare_read(PRK3XI2C_CONTEXT pDevice)
 	}
 
 	write32(pDevice, REG_CON, con);
-	write32(pDevice, REG_MRXCNT, (UINT32)len);
+	step->reg = REG_MRXCNT;
+	step->value = (UINT32)len;
+	step->ready = TRUE;
 }
 
 /**
  * rk3x_i2c_fill_transmit_buf - Fill the transmit buffer with data from msg
  */
-static void rk3x_i2c_fill_transmit_buf(PRK3XI2C_CONTEXT pDevice)
+static void rk3x_i2c_fill_transmit_buf(PRK3XI2C_CONTEXT pDevice, RK3XI2C_STEP *step)
 {
 	unsigned int i, j;
 	UINT32 cnt = 0;
@@ -139,15 +168,17 @@ static void rk3x_i2c_fill_transmit_buf(PRK3XI2C_CONTEXT pDevice)
 			break;
 	}
 
-	write32(pDevice, REG_MTXCNT, cnt);
+	step->reg = REG_MTXCNT;
+	step->value = cnt;
+	step->ready = TRUE;
 }
 
 /* IRQ handlers for individual states */
 
-static void rk3x_i2c_handle_start(PRK3XI2C_CONTEXT pDevice, unsigned int ipd)
+static void rk3x_i2c_handle_start(PRK3XI2C_CONTEXT pDevice, unsigned int ipd, RK3XI2C_STEP *step)
 {
 	if (!(ipd & REG_INT_START)) {
-		rk3x_i2c_stop(pDevice, STATUS_IO_DEVICE_ERROR);
+		rk3x_i2c_stop(pDevice, STATUS_IO_DEVICE_ERROR, step);
 		Rk3xI2CPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "unexpected irq in START: 0x%x\n", ipd);
 		rk3x_i2c_clean_ipd(pDevice);
 		return;
@@ -159,24 +190,21 @@ static void rk3x_i2c_handle_start(PRK3XI2C_CONTEXT pDevice, unsigned int ipd)
 	/* disable start bit */
 	write32(pDevice, REG_CON, read32(pDevice, REG_CON) & ~REG_CON_START);
 
-	/* enable appropriate interrupts and transition */
 	if (pDevice->mode == REG_CON_MOD_TX) {
-		write32(pDevice, REG_IEN, REG_INT_MBTF | REG_INT_NAKRCV);
 		pDevice->state = STATE_WRITE;
-		rk3x_i2c_fill_transmit_buf(pDevice);
+		rk3x_i2c_fill_transmit_buf(pDevice, step);
 	}
 	else {
 		/* in any other case, we are going to be reading. */
-		write32(pDevice, REG_IEN, REG_INT_MBRF | REG_INT_NAKRCV);
 		pDevice->state = STATE_READ;
-		rk3x_i2c_prepare_read(pDevice);
+		rk3x_i2c_prepare_read(pDevice, step);
 	}
 }
 
-static void rk3x_i2c_handle_write(PRK3XI2C_CONTEXT pDevice, unsigned int ipd)
+static void rk3x_i2c_handle_write(PRK3XI2C_CONTEXT pDevice, unsigned int ipd, RK3XI2C_STEP *step)
 {
 	if (!(ipd & REG_INT_MBTF)) {
-		rk3x_i2c_stop(pDevice, STATUS_IO_DEVICE_ERROR);
+		rk3x_i2c_stop(pDevice, STATUS_IO_DEVICE_ERROR, step);
 		Rk3xI2CPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "unexpected irq in WRITE: 0x%x\n", ipd);
 		rk3x_i2c_clean_ipd(pDevice);
 		return;
@@ -188,13 +216,13 @@ static void rk3x_i2c_handle_write(PRK3XI2C_CONTEXT pDevice, unsigned int ipd)
 	/* are we finished? */
 	if (pDevice->processed >= pDevice->currentDescriptor.TransferLength) {
 		pDevice->isLastMsg = TRUE;
-		rk3x_i2c_stop(pDevice, pDevice->transactionStatus);
+		rk3x_i2c_stop(pDevice, pDevice->transactionStatus, step);
 	}
 	else
-		rk3x_i2c_fill_transmit_buf(pDevice);
+		rk3x_i2c_fill_transmit_buf(pDevice, step);
 }
 
-static void rk3x_i2c_handle_read(PRK3XI2C_CONTEXT pDevice, unsigned int ipd)
+static void rk3x_i2c_handle_read(PRK3XI2C_CONTEXT pDevice, unsigned int ipd, RK3XI2C_STEP *step)
 {
 	unsigned int i;
 	size_t len = pDevice->currentDescriptor.TransferLength - pDevice->processed;
@@ -231,18 +259,18 @@ static void rk3x_i2c_handle_read(PRK3XI2C_CONTEXT pDevice, unsigned int ipd)
 	/* are we finished? */
 	if (pDevice->processed >= pDevice->currentDescriptor.TransferLength) {
 		pDevice->isLastMsg = TRUE;
-		rk3x_i2c_stop(pDevice, pDevice->transactionStatus);
+		rk3x_i2c_stop(pDevice, pDevice->transactionStatus, step);
 	}
 	else
-		rk3x_i2c_prepare_read(pDevice);
+		rk3x_i2c_prepare_read(pDevice, step);
 }
 
-static void rk3x_i2c_handle_stop(PRK3XI2C_CONTEXT pDevice, unsigned int ipd)
+static void rk3x_i2c_handle_stop(PRK3XI2C_CONTEXT pDevice, unsigned int ipd, RK3XI2C_STEP *step)
 {
 	unsigned int con;
 
 	if (!(ipd & REG_INT_STOP)) {
-		rk3x_i2c_stop(pDevice, STATUS_IO_DEVICE_ERROR);
+		rk3x_i2c_stop(pDevice, STATUS_IO_DEVICE_ERROR, step);
 		Rk3xI2CPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "unexpected irq in STOP: 0x%x\n", ipd);
 		rk3x_i2c_clean_ipd(pDevice);
 		return;
@@ -261,25 +289,10 @@ static void rk3x_i2c_handle_stop(PRK3XI2C_CONTEXT pDevice, unsigned int ipd)
 
 	/* signal rk3x_i2c_xfer that we are finished */
 	Rk3xI2CPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "%s: Signal complete\n", __func__);
-	WdfInterruptQueueDpcForIsr(pDevice->Interrupt);
 }
 
-BOOLEAN rk3x_i2c_irq(WDFINTERRUPT Interrupt, ULONG MessageID)
+static void rk3x_i2c_process_interrupt(PRK3XI2C_CONTEXT pDevice, UINT32 ipd, RK3XI2C_STEP *step)
 {
-	UNREFERENCED_PARAMETER(MessageID);
-
-	WDFDEVICE Device = WdfInterruptGetDevice(Interrupt);
-	PRK3XI2C_CONTEXT pDevice = GetDeviceContext(Device);
-
-	unsigned int ipd;
-
-	ipd = read32(pDevice, REG_IPD);
-	if (pDevice->state == STATE_IDLE) {
-		Rk3xI2CPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "irq in STATE_IDLE, ipd = 0x%x\n", ipd);
-		rk3x_i2c_clean_ipd(pDevice);
-		goto out;
-	}
-
 	Rk3xI2CPrint(DEBUG_LEVEL_INFO, DBG_IOCTL, "IRQ: state %d, ipd: %x\n", pDevice->state, ipd);
 
 	/* Clean interrupt bits we don't care about */
@@ -295,41 +308,82 @@ BOOLEAN rk3x_i2c_irq(WDFINTERRUPT Interrupt, ULONG MessageID)
 
 		ipd &= ~REG_INT_NAKRCV;
 
-		rk3x_i2c_stop(pDevice, STATUS_INVALID_TRANSACTION);
+		rk3x_i2c_stop(pDevice, STATUS_INVALID_TRANSACTION, step);
+		if (step->ready && (ipd & REG_INT_STOP)) {
+			/* Keep the STOP write before acknowledging a concurrently reported STOP. */
+			write32(pDevice, step->reg, step->value);
+			step->ready = FALSE;
+		}
 	}
 
 	/* is there anything left to handle? */
 	if ((ipd & REG_INT_ALL) == 0)
-		goto out;
+		return;
 
 	switch (pDevice->state) {
 	case STATE_START:
-		rk3x_i2c_handle_start(pDevice, ipd);
+		rk3x_i2c_handle_start(pDevice, ipd, step);
 		break;
 	case STATE_WRITE:
-		rk3x_i2c_handle_write(pDevice, ipd);
+		rk3x_i2c_handle_write(pDevice, ipd, step);
 		break;
 	case STATE_READ:
-		rk3x_i2c_handle_read(pDevice, ipd);
+		rk3x_i2c_handle_read(pDevice, ipd, step);
 		break;
 	case STATE_STOP:
-		rk3x_i2c_handle_stop(pDevice, ipd);
+		rk3x_i2c_handle_stop(pDevice, ipd, step);
 		break;
 	case STATE_IDLE:
 		break;
 	}
+}
 
-out:
+BOOLEAN rk3x_i2c_irq(WDFINTERRUPT Interrupt, ULONG MessageID)
+{
+	UNREFERENCED_PARAMETER(MessageID);
+
+	PRK3XI2C_CONTEXT pDevice = GetDeviceContext(WdfInterruptGetDevice(Interrupt));
+	UINT32 ipd = read32(pDevice, REG_IPD);
+	if ((ipd & pDevice->interruptMask) == 0)
+		return FALSE;
+
+	pDevice->pendingInterrupts |= ipd;
+	rk3x_i2c_set_interrupt_mask(pDevice, 0);
+	WdfInterruptQueueDpcForIsr(Interrupt);
 	return TRUE;
 }
 
-void rk3x_i2c_dpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject) {
-	UNREFERENCED_PARAMETER(AssociatedObject);
+void rk3x_i2c_dpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
+{
+	PRK3XI2C_CONTEXT pDevice = GetDeviceContext(AssociatedObject);
 
-	WDFDEVICE Device = WdfInterruptGetDevice(Interrupt);
-	PRK3XI2C_CONTEXT pDevice = GetDeviceContext(Device);
+	WdfInterruptAcquireLock(Interrupt);
+	UINT32 ipd = pDevice->pendingInterrupts;
+	pDevice->pendingInterrupts = 0;
+	if (ipd != 0)
+		pDevice->dpcActive = TRUE;
+	WdfInterruptReleaseLock(Interrupt);
+	if (ipd == 0)
+		return;
 
-	KeSetEvent(&pDevice->waitEvent, IO_NO_INCREMENT, FALSE);
+	/* The request thread cannot release the transfer buffer while the DPC owns it. */
+	RK3XI2C_STEP step = { 0 };
+	rk3x_i2c_process_interrupt(pDevice, ipd, &step);
+
+	WdfInterruptAcquireLock(Interrupt);
+	BOOLEAN signal = pDevice->transferAborted || !pDevice->isBusy;
+	pDevice->dpcActive = FALSE;
+	/* Publish a pending signal before releasing the lock and setting the event. */
+	pDevice->signalPending = signal;
+	if (!signal) {
+		/* Arm the interrupt before triggering the next hardware operation. */
+		rk3x_i2c_set_interrupt_mask(pDevice, rk3x_i2c_get_interrupt_mask(pDevice->state));
+		if (step.ready)
+			write32(pDevice, step.reg, step.value);
+	}
+	WdfInterruptReleaseLock(Interrupt);
+	if (signal)
+		KeSetEvent(&pDevice->waitEvent, IO_NO_INCREMENT, FALSE);
 }
 
 /**
@@ -364,6 +418,9 @@ NTSTATUS i2c_xfer_single(
 	UINT32 addr = (pTarget->Settings.Address & 0x7f) << 1;
 
 	KeClearEvent(&pDevice->waitEvent);
+	WdfInterruptAcquireLock(pDevice->Interrupt);
+	pDevice->transferAborted = FALSE;
+	pDevice->signalPending = FALSE;
 
 	if (descriptor.Direction == SpbTransferDirectionFromDevice) { //xfer read
 		addr |= 1; /* set read bit */
@@ -392,22 +449,34 @@ NTSTATUS i2c_xfer_single(
 	pDevice->transactionStatus = STATUS_SUCCESS;
 
 	rk3x_i2c_start(pDevice);
+	WdfInterruptReleaseLock(pDevice->Interrupt);
 
 	LARGE_INTEGER Timeout;
 	Timeout.QuadPart = -10 * 100 * WAIT_TIMEOUT;
-	status = KeWaitForSingleObject(&pDevice->waitEvent, Executive, KernelMode, TRUE, &Timeout); //Wait for interrupt
+	status = KeWaitForSingleObject(&pDevice->waitEvent, Executive, KernelMode, FALSE, &Timeout);
 
 	if (status == STATUS_TIMEOUT) {
+		WdfInterruptAcquireLock(pDevice->Interrupt);
+		pDevice->transferAborted = TRUE;
+		rk3x_i2c_set_interrupt_mask(pDevice, 0);
+		pDevice->pendingInterrupts = 0;
+		BOOLEAN waitForDpc = pDevice->dpcActive || pDevice->signalPending;
+		WdfInterruptReleaseLock(pDevice->Interrupt);
+		/* Retire any DPC that took the buffer or is still about to signal this wait. */
+		if (waitForDpc)
+			KeWaitForSingleObject(&pDevice->waitEvent, Executive, KernelMode, FALSE, NULL);
+
 		Rk3xI2CPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "timeout, ipd: 0x%02x, state: %d\n",
 			read32(pDevice, REG_IPD), pDevice->state);
 
 		/* Force a STOP condition without interrupt */
-		write32(pDevice, REG_IEN, 0);
 		UINT32 val = read32(pDevice, REG_CON) & REG_CON_TUNING_MASK;
 		val |= REG_CON_EN | REG_CON_STOP;
 		write32(pDevice, REG_CON, val);
 
 		pDevice->state = STATE_IDLE;
+		pDevice->isBusy = FALSE;
+		pDevice->currentMDLChain = NULL;
 
 		status = STATUS_IO_TIMEOUT;
 		return status;
