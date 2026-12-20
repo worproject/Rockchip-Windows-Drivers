@@ -284,7 +284,7 @@ NTSTATUS SubmitAudioDMA(
 	pxs.ccr = ccr;
 	pxs.involvesDevice = TRUE;
 	pxs.toDevice = !fromDevice;
-	pxs.Peripheral = Thread->Id;
+	pxs.Peripheral = Thread->PeriphReq;
 
 	pxs.numPeriods = len / periodLen;
 	pxs.srcAddr = srcAddr;
