@@ -12,6 +12,7 @@ typedef struct _RK_TPLG {
 	char audio_tplg[32];
 	UINT32 i2s_tx_route;
 	UINT32 i2s_rx_route;
+	UINT32 hdmi_port;	// rockchip,hdmi-port: 0 = hdmi0, 1 = hdmi1, 2 = DP0
 } RK_TPLG, *PRK_TPLG;
 
 NTSTATUS GetRKTplg(WDFDEVICE FxDevice, RK_TPLG *rkTplg);

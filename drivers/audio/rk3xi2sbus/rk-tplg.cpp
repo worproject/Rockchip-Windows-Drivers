@@ -26,6 +26,7 @@ GetRKTplg(
 	}
 
 	NTSTATUS status = STATUS_ACPI_NOT_INITIALIZED;
+	BOOLEAN hasHdmiPort = FALSE;
 	ACPI_EVAL_INPUT_BUFFER_EX inputBuffer;
 	RtlZeroMemory(&inputBuffer, sizeof(inputBuffer));
 
@@ -116,7 +117,7 @@ GetRKTplg(
 
 	RtlZeroMemory(rkTplg, sizeof(*rkTplg));
 	rkTplg->magic = RKTPLG_MAGIC;
-	rkTplg->length = sizeof(*rkTplg);
+	rkTplg->length = FIELD_OFFSET(RK_TPLG, hdmi_port);
 
 	PACPI_METHOD_ARGUMENT currArgument = &outputBuffer->Argument[0];
 	for (ULONG i = 0; i < outputBuffer->Count; i += 2) {
@@ -161,7 +162,17 @@ GetRKTplg(
 			else if (CHECK_STR(dsdParameterName, "rockchip,i2s-rx-route")) {
 				copyDSDParamNum(dsdParameterData, &rkTplg->i2s_rx_route);
 			}
+			else if (CHECK_STR(dsdParameterName, "rockchip,hdmi-port")) {
+				copyDSDParamNum(dsdParameterData, &rkTplg->hdmi_port);
+				hasHdmiPort = TRUE;
+			}
 		}
+	}
+
+	if (NT_SUCCESS(status)) {
+		// rockchip,hdmi-port is optional. Keep the length of the old structure
+		// when the key is absent, so csaudiork3x can tell the field is missing.
+		rkTplg->length = hasHdmiPort ? sizeof(*rkTplg) : FIELD_OFFSET(RK_TPLG, hdmi_port);
 	}
 
 Exit:

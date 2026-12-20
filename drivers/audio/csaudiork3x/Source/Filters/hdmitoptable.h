@@ -126,17 +126,43 @@ PCPROPERTY_ITEM PropertiesHdmiTopoFilter[] =
         KSPROPERTY_TYPE_GET |
         KSPROPERTY_TYPE_BASICSUPPORT,
         PropertyHandler_HdmiTopoFilter
+    },
+    {
+        &KSPROPSETID_Jack,
+        KSPROPERTY_JACK_SINK_INFO,
+        KSPROPERTY_TYPE_GET |
+        KSPROPERTY_TYPE_BASICSUPPORT,
+        PropertyHandler_HdmiTopoFilter
+    },
+    {
+        &KSPROPSETID_Jack,
+        KSPROPERTY_JACK_CONTAINERID,
+        KSPROPERTY_TYPE_GET |
+        KSPROPERTY_TYPE_BASICSUPPORT,
+        PropertyHandler_HdmiTopoFilter
     }
 };
 
-DEFINE_PCAUTOMATION_TABLE_PROP(AutomationHdmiTopoFilter, PropertiesHdmiTopoFilter);
+//=============================================================================
+static
+PCEVENT_ITEM PropertiesHdmiTopoFilterEvent[] =
+{
+    {
+        &KSEVENTSETID_PinCapsChange,
+        KSEVENT_PINCAPS_JACKINFOCHANGE,
+        KSEVENT_TYPE_ENABLE | KSEVENT_TYPE_BASICSUPPORT,
+        PropertyHandler_HdmiJackEvent
+    }
+};
+
+DEFINE_PCAUTOMATION_TABLE_PROP_EVENT(AutomationHdmiTopoFilterEvents, PropertiesHdmiTopoFilter, PropertiesHdmiTopoFilterEvent);
 
 //=============================================================================
 static
 PCFILTER_DESCRIPTOR HdmiTopoMiniportFilterDescriptor =
 {
   0,                                            // Version
-  &AutomationHdmiTopoFilter,                 // AutomationTable
+  &AutomationHdmiTopoFilterEvents,              // AutomationTable
   sizeof(PCPIN_DESCRIPTOR),                     // PinSize
   SIZEOF_ARRAY(HdmiTopoMiniportPins),        // PinCount
   HdmiTopoMiniportPins,                      // Pins
