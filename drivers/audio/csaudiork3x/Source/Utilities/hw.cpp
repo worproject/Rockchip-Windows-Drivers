@@ -59,6 +59,9 @@ Return Value:
     RtlZeroMemory(&this->outputStream, sizeof(this->outputStream));
     RtlZeroMemory(&this->inputStream, sizeof(this->inputStream));
 
+    this->isJack = FALSE;
+    this->isSpdif = FALSE;
+
     m_rkdspInterface = *RKdspInterface;
     m_wdfDevice = wdfDevice;
 
@@ -86,6 +89,14 @@ bool CCsAudioRk3xHW::ResourcesValidated() {
         return false;
 
     this->isJack = (strcmp(this->rkTPLG.audio_tplg, JACK_TPLG) == 0);
+    this->isSpdif = FALSE;
+    if (!this->isJack && this->m_MMIO.Len >= SPDIF_VERSION + sizeof(UINT32)) {
+        UINT32 i2sVer = i2s_read32(I2S_VERSION);
+        UINT32 spdifVer = i2s_read32(SPDIF_VERSION);
+        if (i2sVer == 0 && (spdifVer >> 16) == 0x2016) {
+            this->isSpdif = TRUE;
+        }
+    }
 
     if (this->isJack) {
         if (!NT_SUCCESS(this->CSAudioAPIInit()))
@@ -147,11 +158,36 @@ NTSTATUS CCsAudioRk3xHW::rk3x_init() {
 #if USERKHW
 
     this->m_rkdspInterface.SetDSPPowerState(this->m_rkdspInterface.Context, PowerDeviceD0);
+
+    if (this->isSpdif) {
+        // RK3588 SPDIF_TX2 -> DPTX0 (TRM Part 1, sections 23.5 and 23.6):
+        // MCLK is 24.576 MHz (512 * 48 kHz); MCD=3 divides by 4 to 128 * fs while
+        // DPTX0 oversamples at 4x (512 * fs). HWT=1 packs stereo 16-bit {R16, L16}
+        // into each 32-bit SPDIF_SMPDR write, matching pl330dma 32-bit audio bursts.
+        const UINT32 cfgr = SPDIF_CFGR_MCD(3) | SPDIF_CFGR_CSE | SPDIF_CFGR_HWT;
+        i2s_write32(SPDIF_XFER, 0);
+        i2s_write32(SPDIF_DMACR, 0);
+        i2s_write32(SPDIF_INTCR, 0);
+        i2s_write32(SPDIF_CFGR, cfgr | SPDIF_CFGR_CLR);
+        KeStallExecutionProcessor(50);
+        i2s_write32(SPDIF_CFGR, cfgr);
+        for (UINT32 i = 0; i < 12; i++) {
+            i2s_write32(SPDIF_VLDFR0 + i * 4, 0);
+            i2s_write32(SPDIF_USRDR0 + i * 4, 0);
+            i2s_write32(SPDIF_CHNSR0 + i * 4, 0);
+        }
+        // IEC 60958 Channel Status: consumer LPCM, copy permitted, 48 kHz, 16-bit.
+        i2s_write32(SPDIF_CHNSR0 + 0, 0x00040004);
+        i2s_write32(SPDIF_CHNSR0 + 4, 0x02000200);
+        i2s_write32(SPDIF_CHNSR0 + 8, 0x00020002);
+        i2s_write32(SPDIF_DMACR, SPDIF_DMACR_TDL(16));
+        return STATUS_SUCCESS;
+    }
     
     //write defaults
     i2s_write32(I2S_TXCR, 0x7200000f);
     i2s_write32(I2S_RXCR, 0x01c8000f);
-    i2s_write32(I2S_CKR, 0x00001f1f);
+    i2s_write32(I2S_CKR, this->isJack ? 0x00001f1f : 0x0000001f);
     i2s_write32(I2S_DMACR, 0x001f0000);
     i2s_write32(I2S_INTCR, 0x01f00000);
     i2s_write32(I2S_TDM_TXCR, 0x00003eff);
@@ -179,9 +215,21 @@ NTSTATUS CCsAudioRk3xHW::rk3x_init() {
     i2s_update32(I2S_CLKDIV,
         I2S_CLKDIV_TXM_MASK | I2S_CLKDIV_RXM_MASK,
         I2S_CLKDIV_TXM(4) | I2S_CLKDIV_RXM(4));
-    i2s_update32(I2S_CKR,
-        I2S_CKR_TSD_MASK | I2S_CKR_RSD_MASK,
-        I2S_CKR_TSD(64) | I2S_CKR_RSD(64));
+    if (this->isJack) {
+        i2s_update32(I2S_CKR,
+            I2S_CKR_TSD_MASK | I2S_CKR_RSD_MASK,
+            I2S_CKR_TSD(64) | I2S_CKR_RSD(64));
+    }
+    else {
+        // RK3588 I2S4/I2S8 (DP0/DP1, master TX only) widen I2S_CKR.TSD to 9 bits
+        // [8:0] (reset 0x00003e1f, [17:9] RO 0x1f). Writing RSD(64) into [15:8]
+        // sets bit 8 and turns TSD from 64 (0x03f) into 320 (0x13f), slowing LRCK
+        // by 5x to 9.6 kHz. Non-jack topologies (HDMI/DP) are playback-only, so
+        // clear [15:8] and program only TSD.
+        i2s_update32(I2S_CKR,
+            I2S_CKR_TSD_MASK | I2S_CKR_RSD_MASK,
+            I2S_CKR_TSD(64));
+    }
 
     i2s_update32(I2S_TXCR,
         I2S_TXCR_VDW_MASK | I2S_TXCR_CSR_MASK,
@@ -238,6 +286,12 @@ NTSTATUS CCsAudioRk3xHW::rk3x_deinit() {
 }
 
 BOOLEAN CCsAudioRk3xHW::rk3x_irq() {
+    if (this->isSpdif) {
+        (VOID)i2s_read32(SPDIF_INTSR);
+        i2s_write32(SPDIF_INTCR, SPDIF_INTCR_UDTIC | SPDIF_INTCR_BTTIC);
+        return TRUE;
+    }
+
     UINT32 val = i2s_read32(I2S_INTSR);
 
     if (val & I2S_INTSR_TXUI_ACT) {
@@ -283,9 +337,12 @@ NTSTATUS CCsAudioRk3xHW::rk3x_program_dma(eDeviceType deviceType, PMDL mdl, IPor
     case eOutputDevice:
         dmaIndex = this->rkTPLG.tx;
         i2sStream->recording = FALSE;
-        deviceReg = I2S_TXDR;
+        deviceReg = this->isSpdif ? SPDIF_SMPDR : I2S_TXDR;
         break;
     case eInputDevice:
+        if (this->isSpdif) {
+            return STATUS_NOT_SUPPORTED;
+        }
         dmaIndex = this->rkTPLG.rx;
         i2sStream->recording = TRUE;
         deviceReg = I2S_RXDR;
@@ -356,17 +413,26 @@ NTSTATUS CCsAudioRk3xHW::rk3x_play(eDeviceType deviceType) {
         return STATUS_SUCCESS;
     }
 
-    switch (deviceType) {
-    case eOutputDevice:
-        i2s_update32(I2S_DMACR, I2S_DMACR_TDE_MASK, I2S_DMACR_TDE(1));
-        i2s_update32(I2S_XFER, I2S_XFER_TXS_MASK, I2S_XFER_TXS_START);
-        break;
-    case eInputDevice:
-        i2s_update32(I2S_DMACR, I2S_DMACR_RDE_MASK, I2S_DMACR_RDE(1));
-        i2s_update32(I2S_XFER, I2S_XFER_RXS_MASK, I2S_XFER_RXS_START);
-        break;
-    default:
-        return STATUS_INVALID_PARAMETER;
+    if (this->isSpdif) {
+        if (deviceType != eOutputDevice) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        i2s_update32(SPDIF_DMACR, SPDIF_DMACR_TDE, SPDIF_DMACR_TDE);
+        i2s_write32(SPDIF_XFER, SPDIF_XFER_START);
+    }
+    else {
+        switch (deviceType) {
+        case eOutputDevice:
+            i2s_update32(I2S_DMACR, I2S_DMACR_TDE_MASK, I2S_DMACR_TDE(1));
+            i2s_update32(I2S_XFER, I2S_XFER_TXS_MASK, I2S_XFER_TXS_START);
+            break;
+        case eInputDevice:
+            i2s_update32(I2S_DMACR, I2S_DMACR_RDE_MASK, I2S_DMACR_RDE(1));
+            i2s_update32(I2S_XFER, I2S_XFER_RXS_MASK, I2S_XFER_RXS_START);
+            break;
+        default:
+            return STATUS_INVALID_PARAMETER;
+        }
     }
 #endif
 
@@ -407,17 +473,23 @@ NTSTATUS CCsAudioRk3xHW::rk3x_stop(eDeviceType deviceType) {
         ExNotifyCallback(this->CSAudioAPICallback, &arg, &CsAudioArg2);
     }
 
-    switch (deviceType) {
-    case eOutputDevice:
-        i2s_update32(I2S_DMACR, I2S_DMACR_TDE_MASK, I2S_DMACR_TDE(0));
-        i2s_update32(I2S_XFER, I2S_XFER_TXS_MASK, I2S_XFER_TXS_STOP);
-        break;
-    case eInputDevice:
-        i2s_update32(I2S_DMACR, I2S_DMACR_RDE_MASK, I2S_DMACR_RDE(0));
-        i2s_update32(I2S_XFER, I2S_XFER_RXS_MASK, I2S_XFER_RXS_STOP);
-        break;
-    default:
-        return STATUS_INVALID_PARAMETER;
+    if (this->isSpdif) {
+        i2s_update32(SPDIF_DMACR, SPDIF_DMACR_TDE, 0);
+        i2s_write32(SPDIF_XFER, 0);
+    }
+    else {
+        switch (deviceType) {
+        case eOutputDevice:
+            i2s_update32(I2S_DMACR, I2S_DMACR_TDE_MASK, I2S_DMACR_TDE(0));
+            i2s_update32(I2S_XFER, I2S_XFER_TXS_MASK, I2S_XFER_TXS_STOP);
+            break;
+        case eInputDevice:
+            i2s_update32(I2S_DMACR, I2S_DMACR_RDE_MASK, I2S_DMACR_RDE(0));
+            i2s_update32(I2S_XFER, I2S_XFER_RXS_MASK, I2S_XFER_RXS_STOP);
+            break;
+        default:
+            return STATUS_INVALID_PARAMETER;
+        }
     }
 
     PVOID dmaContext = m_DMAInterface.InterfaceHeader.Context;
@@ -426,32 +498,39 @@ NTSTATUS CCsAudioRk3xHW::rk3x_stop(eDeviceType deviceType) {
     this->m_DMAInterface.StopDMA(dmaContext, dmaThread);
     this->m_DMAInterface.FreeChannel(dmaContext, dmaThread);
 
-    UINT32 clr = 0;
-
-    switch (deviceType) {
-    case eOutputDevice:
-        clr = I2S_CLR_TXC;
-        break;
-    case eInputDevice:
-        clr = I2S_CLR_RXC;
-        break;
-    default:
-        return STATUS_INVALID_PARAMETER;
+    if (this->isSpdif) {
+        i2s_update32(SPDIF_CFGR, SPDIF_CFGR_CLR, SPDIF_CFGR_CLR);
+        KeStallExecutionProcessor(50);
+        i2s_update32(SPDIF_CFGR, SPDIF_CFGR_CLR, 0);
     }
+    else {
+        UINT32 clr = 0;
 
-    i2s_update32(I2S_CLR, clr, clr);
-
-    for (int i = 0; i < 10; i++) {
-        UINT32 reg = i2s_read32(I2S_CLR);
-        if ((reg & clr) == 0){
+        switch (deviceType) {
+        case eOutputDevice:
+            clr = I2S_CLR_TXC;
             break;
+        case eInputDevice:
+            clr = I2S_CLR_RXC;
+            break;
+        default:
+            return STATUS_INVALID_PARAMETER;
         }
-        LARGE_INTEGER Interval;
-        Interval.QuadPart = -100;
-        KeDelayExecutionThread(KernelMode, FALSE, &Interval);
-    }
 
-    i2s_update32(I2S_CLR, clr, 0);
+        i2s_update32(I2S_CLR, clr, clr);
+
+        for (int i = 0; i < 10; i++) {
+            UINT32 reg = i2s_read32(I2S_CLR);
+            if ((reg & clr) == 0){
+                break;
+            }
+            LARGE_INTEGER Interval;
+            Interval.QuadPart = -100;
+            KeDelayExecutionThread(KernelMode, FALSE, &Interval);
+        }
+
+        i2s_update32(I2S_CLR, clr, 0);
+    }
 
     i2sStream->dmaThread = NULL;
     i2sStream->bufferBytes = 0;

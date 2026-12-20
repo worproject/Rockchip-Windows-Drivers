@@ -308,6 +308,33 @@ enum {
 #define I2S_TDM_TXCR	(0x0030)
 #define I2S_TDM_RXCR	(0x0034)
 #define I2S_CLKDIV	(0x0038)
+#define I2S_VERSION	(0x003c)
+
+/* Rockchip SPDIF TX REGS (RK3588 TRM Part 1 Chapter 23) */
+#define SPDIF_CFGR		(0x0000)
+#define SPDIF_SDBLR		(0x0004)
+#define SPDIF_DMACR		(0x0008)
+#define SPDIF_INTCR		(0x000c)
+#define SPDIF_INTSR		(0x0010)
+#define SPDIF_XFER		(0x0018)
+#define SPDIF_SMPDR		(0x0020)
+#define SPDIF_VLDFR0		(0x0060)
+#define SPDIF_USRDR0		(0x0090)
+#define SPDIF_CHNSR0		(0x00c0)
+#define SPDIF_VERSION		(0x01c0)
+
+#define SPDIF_CFGR_MCD(x)	(((x) & 0xff) << 16)
+#define SPDIF_CFGR_CLR		BIT(7)
+#define SPDIF_CFGR_CSE		BIT(6)
+#define SPDIF_CFGR_HWT		BIT(2)
+
+#define SPDIF_DMACR_TDE		BIT(5)
+#define SPDIF_DMACR_TDL(x)	((x) & 0x1f)
+
+#define SPDIF_INTCR_UDTIC	BIT(17)
+#define SPDIF_INTCR_BTTIC	BIT(16)
+
+#define SPDIF_XFER_START	BIT(0)
 
 #define HIWORD_UPDATE(v, h, l)	(((v) << (l)) | (GENMASK((h), (l)) << 16))
 
